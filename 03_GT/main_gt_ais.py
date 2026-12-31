@@ -14,6 +14,8 @@ experiments, numbered as in the plan of the journal paper (method.tex, Table 1):
   exp5_gamma_robustness    : horizon, 2x2 at gamma in {0.8, 0.9, 0.999}, one head
   exp6_social_discount     : horizon, empathic stream discounted with its own
                              gamma_others (two-head DQN) + matched-alpha controls
+  exp3_graded_alpha_no_res / exp4_graded_precision_no_res       : Option B moderator follow-ups (g_R = 0, triggered by exp2)
+  exp3_graded_alpha_gamma080 / exp4_graded_precision_gamma080   : Option B moderator follow-ups (gamma = 0.8, triggered by exp5)
 exp7 (reference policies) and exp8 (frozen weights) involve no training: they are analysis notebooks.
 
 usage:
@@ -170,6 +172,31 @@ EXPERIMENTS["exp6_social_discount"] = (
                       gamma_others=GAMMA_SELF_EXP6)
        for g in GAMMA_OTHERS_EXP6 if g != GAMMA_SELF_EXP6]
 )
+
+# Moderator follow-ups (Option B), triggered by exp2 (g_R x alpha: eta_p^2 = 0.77 on Gini)
+# and exp5 (gamma x alpha: eta_p^2 = 0.87 on Gini) under the sequential rule (p < .05, eta_p^2 >= .06).
+# Conditions already computed in exp2 (A-D_nores) and exp5 (A-D_res_gamma080) are automatically
+# reused via config_id; 18 new conditions x 20 replications = 360 new runs.
+EXPERIMENTS["exp3_graded_alpha_no_res"] = [
+    make_condition(f"alpha{int(alpha * 100):03d}_nores",
+                   see_resource=False, see_emotions=True, alpha=alpha)
+    for alpha in (0.0, 0.25, 0.5, 0.75, 0.99)
+]
+EXPERIMENTS["exp4_graded_precision_no_res"] = [
+    make_condition(f"rho{int(rho * 100):03d}_alpha{int(alpha * 100):03d}_nores",
+                   see_resource=False, see_emotions=True, emotion_precision=rho, alpha=alpha)
+    for alpha in (0.0, 0.5) for rho in (0.0, 0.25, 0.5, 0.75, 1.0)
+]
+EXPERIMENTS["exp3_graded_alpha_gamma080"] = [
+    make_condition(f"alpha{int(alpha * 100):03d}_res_gamma080",
+                   see_resource=True, see_emotions=True, alpha=alpha, gamma=0.8)
+    for alpha in (0.0, 0.25, 0.5, 0.75, 0.99)
+]
+EXPERIMENTS["exp4_graded_precision_gamma080"] = [
+    make_condition(f"rho{int(rho * 100):03d}_alpha{int(alpha * 100):03d}_gamma080",
+                   see_resource=True, see_emotions=True, emotion_precision=rho, alpha=alpha, gamma=0.8)
+    for alpha in (0.0, 0.5) for rho in (0.0, 0.25, 0.5, 0.75, 1.0)
+]
 
 # when --exp is not given
 RUN_EXPERIMENTS = [

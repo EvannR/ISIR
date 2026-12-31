@@ -16,6 +16,8 @@ import seaborn as sns
 from IPython.display import display
 from scipy import stats
 from scipy.ndimage import uniform_filter1d
+from statsmodels.duration.hazard_regression import PHReg
+from statsmodels.duration.survfunc import SurvfuncRight, survdiff
 from statsmodels.formula.api import ols
 from statsmodels.stats.anova import anova_lm
 
@@ -27,11 +29,37 @@ MIN_ETA_SQ = 0.06     # smallest partial eta squared for a factor to count as a 
 TARGET_SEEDS = 20     # replications per condition of the full campaign
 SMOOTH_WINDOW = 5     # eval episodes averaged in the learning curves (0 = raw)
 
+# Non-learning reference policies (exp7, Monte Carlo 5000 episodes, Section 1.14)
+REFERENCE_POLICIES = {
+    "always_exploit": {
+        "depletion_step": 565.133, "depletion_step_sd": 106.699,
+        "gini_meals": 0.036, "censored_frac": 0.003,
+        "total_meals": 500.002, "consumption_rate": 500.0 / (6 * 565.133),
+        "personal_reward": np.nan,
+    },
+    "random": {
+        "depletion_step": 974.182, "depletion_step_sd": 52.146,
+        "gini_meals": 0.045, "censored_frac": 0.699,
+        "total_meals": 498.808, "consumption_rate": 498.808 / (6 * 974.182),
+        "personal_reward": np.nan,
+    },
+    "always_abstain": {
+        "depletion_step": 1000.0, "depletion_step_sd": 0.0,
+        "gini_meals": 0.0, "censored_frac": 1.0,
+        "total_meals": 0.0, "consumption_rate": 0.0,
+        "personal_reward": 0.0,
+    },
+}
+
 METRIC_LABEL = {
     "depletion_step": "Depletion step (steps before the pool empties)",
     "gini_meals": "Gini coefficient of meals",
     "total_meals": "Total meals consumed per episode",
+    "consumption_rate": "Consumption rate (meals per agent per step)",
     "personal_reward": "Personal reward per agent (episode sum)",
+    "empathic_reward": "Empathic reward per agent (episode sum)",
+    "censored_frac": "Right-censoring rate (end of training)",
+    "stabilization_episode": "Learning speed (stabilization episode)",
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -69,6 +97,24 @@ def apply_house_style():
 # ---------------------------------------------------------------------------------------------
 
 
+def add_derived_metrics(df):
+    """Attach primary and secondary episode-level metrics defined in Section 1.8."""
+    df = df.copy()
+    df["depletion_step"] = df["total_steps"]
+    df["censored"] = (df["total_steps"] >= df["max_steps"]) & (df["resource_remaining"] > 0)
+    meal_cols = [c for c in df.columns if re.fullmatch(r"meals_\d+", c)]
+    n_agents = max(len(meal_cols), 1)
+    df["total_meals"] = df[meal_cols].sum(axis=1)
+    df["consumption_rate"] = df["total_meals"] / (n_agents * df["total_steps"].clip(lower=1))
+    personal_cols = [c for c in df.columns if re.fullmatch(r"total_personal_reward_\d+", c)]
+    if personal_cols:
+        df["personal_reward"] = df[personal_cols].mean(axis=1)
+    empathic_cols = [c for c in df.columns if re.fullmatch(r"total_empathic_reward_\d+", c)]
+    if empathic_cols:
+        df["empathic_reward"] = df[empathic_cols].mean(axis=1)
+    return df
+
+
 def load_runs(folder):
     """every *_episode_summary.csv of one folder, without the interrupted runs, with the derived metrics."""
     folder = Path(folder)
@@ -91,15 +137,7 @@ def load_runs(folder):
     dupes = int(df.duplicated(subset=["condition", "seed", "phase", "episode"]).sum())
     assert dupes == 0, f"{dupes} duplicated episode rows: check for a re-run written twice"
 
-    # the episode ends when the pool hits 0, so total_steps is the depletion step, except
-    # when the episode is cut off at max_steps with resource left (right-censoring)
-    df["depletion_step"] = df["total_steps"]
-    df["censored"] = (df["total_steps"] >= df["max_steps"]) & (df["resource_remaining"] > 0)
-    meal_cols = [c for c in df.columns if re.fullmatch(r"meals_\d+", c)]
-    df["total_meals"] = df[meal_cols].sum(axis=1)
-    personal_cols = [c for c in df.columns if re.fullmatch(r"total_personal_reward_\d+", c)]
-    df["personal_reward"] = df[personal_cols].mean(axis=1)
-    return df
+    return add_derived_metrics(df)
 
 
 def seed_inventory(df):
@@ -141,18 +179,113 @@ def report_censoring(ev, keys=("condition",)):
 
 def end_of_training(eval_df, group_keys, last_n=LAST_N_EVAL):
     """one row per (group, seed): mean over its last `last_n` evaluation episodes."""
+    if "consumption_rate" not in eval_df.columns or "empathic_reward" not in eval_df.columns:
+        eval_df = add_derived_metrics(eval_df)
     keys = list(group_keys) + ["seed"]
     tail = eval_df.sort_values("episode").groupby(keys, observed=True).tail(last_n)
-    return (tail.groupby(keys, observed=True)
-                .agg(depletion_step=("depletion_step", "mean"),
-                     gini_meals=("gini_meals", "mean"),
-                     total_meals=("total_meals", "mean"),
-                     personal_reward=("personal_reward", "mean"),
-                     censored_frac=("censored", "mean"),
-                     n_eval=("episode", "size"),
-                     from_episode=("episode", "min"),
-                     to_episode=("episode", "max"))
-                .reset_index())
+    agg_spec = dict(
+        depletion_step=("depletion_step", "mean"),
+        gini_meals=("gini_meals", "mean"),
+        total_meals=("total_meals", "mean"),
+        consumption_rate=("consumption_rate", "mean"),
+        censored_frac=("censored", "mean"),
+        n_eval=("episode", "size"),
+        from_episode=("episode", "min"),
+        to_episode=("episode", "max"),
+    )
+    if "personal_reward" in tail.columns:
+        agg_spec["personal_reward"] = ("personal_reward", "mean")
+    if "empathic_reward" in tail.columns:
+        agg_spec["empathic_reward"] = ("empathic_reward", "mean")
+    return tail.groupby(keys, observed=True).agg(**agg_spec).reset_index()
+
+
+def compute_learning_speed(eval_df, group_keys, last_n=LAST_N_EVAL, window=5,
+                           rel_tol=0.10, abs_tol=50.0):
+    """
+    Per-run stabilization episode (Section 1.8): earliest training episode >= 0 from which
+    the trailing `window`-eval mean of greedy depletion_step stays within
+    +/- max(rel_tol * plateau, abs_tol) of the run's end-of-training plateau (last `last_n` evals).
+    """
+    if "depletion_step" not in eval_df.columns:
+        eval_df = add_derived_metrics(eval_df)
+    keys = list(group_keys) + ["seed"]
+    rows = []
+    for vals, grp in eval_df.sort_values("episode").groupby(keys, observed=True):
+        vals = vals if isinstance(vals, tuple) else (vals,)
+        rec = dict(zip(keys, vals))
+        g_train = grp[grp["episode"] >= 0].sort_values("episode")
+        plateau = float(g_train.tail(last_n)["depletion_step"].mean())
+        tol = max(rel_tol * plateau, abs_tol)
+        smoothed = g_train["depletion_step"].rolling(window, min_periods=1).mean().to_numpy()
+        eps = g_train["episode"].to_numpy()
+        within = np.abs(smoothed - plateau) <= tol
+        outside_idx = np.where(~within)[0]
+        if len(outside_idx) == 0:
+            stab_ep = int(eps[0])
+        elif outside_idx[-1] + 1 < len(eps):
+            stab_ep = int(eps[outside_idx[-1] + 1])
+        else:
+            stab_ep = int(eps[-1])
+        ep_neg1 = grp.loc[grp["episode"] == -1, "depletion_step"]
+        rec["ep_neg1_steps"] = float(ep_neg1.iloc[0]) if len(ep_neg1) else np.nan
+        rec["plateau_steps"] = plateau
+        rec["stabilization_episode"] = stab_ep
+        rows.append(rec)
+    return pd.DataFrame(rows)
+
+
+def report_secondary_metrics(eval_df, group_keys, group_col, order=None, last_n=LAST_N_EVAL,
+                             show_early_plot=True, colors=None):
+    """
+    Report all Section 1.8 secondary variables (end-of-training censoring rate, consumption rate,
+    personal and empathic rewards, learning speed) and reference-policy benchmarks (Section 1.14).
+    Returns (seed_secondary_df, learning_speed_df).
+    """
+    ev = add_derived_metrics(eval_df)
+    seed_sec = end_of_training(ev, group_keys, last_n=last_n)
+    speed_df = compute_learning_speed(ev, group_keys, last_n=last_n)
+    merged = seed_sec.merge(speed_df[list(group_keys) + ["seed", "stabilization_episode"]],
+                            on=list(group_keys) + ["seed"], how="left")
+
+    cols = ["censored_frac", "consumption_rate", "personal_reward", "empathic_reward",
+            "stabilization_episode"]
+    cols = [c for c in cols if c in merged.columns]
+    tbl = merged.groupby(group_col, observed=True)[cols].agg(["mean", "std"])
+    med_speed = merged.groupby(group_col, observed=True)["stabilization_episode"].median()
+    tbl[("stabilization_episode", "median")] = med_speed
+    if order is not None:
+        tbl = tbl.reindex(order)
+    print("Secondary variables (run-level, last 10 greedy evals + learning speed):")
+    display(tbl.round(3))
+
+    ref_df = pd.DataFrame(REFERENCE_POLICIES).T[
+        ["depletion_step", "gini_meals", "censored_frac", "total_meals", "consumption_rate"]
+    ]
+    print("Reference policies (exp7, Section 1.14):")
+    display(ref_df.round(3))
+
+    if show_early_plot:
+        early = ev[ev["episode"] <= 29]
+        groups = order if order is not None else sorted(ev[group_col].unique())
+        pal = colors if colors is not None else (CAT if len(groups) <= 4 else ORDINAL_BLUE)
+        fig, ax = plt.subplots(figsize=(8.2, 3.8))
+        for i, g in enumerate(groups):
+            sub = early[early[group_col] == g].groupby("episode", observed=True)["depletion_step"].mean()
+            ax.plot(sub.index, sub.values, marker="o", ms=3.5, lw=1.8,
+                    color=pal[i % len(pal)], label=str(g))
+        ax.axhline(REFERENCE_POLICIES["always_exploit"]["depletion_step"], color=INK["muted"],
+                   ls=":", lw=1.2, label="always_exploit (565)")
+        ax.axhline(REFERENCE_POLICIES["random"]["depletion_step"], color=INK["secondary"],
+                   ls="--", lw=1.2, label="random (974)")
+        ax.set_xlabel("Training episode (dense early evaluations, -1 to 29)")
+        ax.set_ylabel("Greedy depletion step")
+        ax.set_title("Early learning dynamics (episode -1 to 29)")
+        ax.legend(loc="best", ncols=2, fontsize=8)
+        fig.tight_layout()
+        plt.show()
+
+    return merged, speed_df
 
 
 # ---------------------------------------------------------------------------------------------
@@ -185,6 +318,12 @@ def holm(pvals):
         running = max(running, (m - rank) * p[idx])
         adjusted[idx] = min(running, 1.0)
     return adjusted
+
+
+def bonferroni(pvals):
+    """Bonferroni adjusted p-values (Section 1.9 convention)."""
+    p = np.asarray(pvals, dtype=float)
+    return np.minimum(p * len(p), 1.0)
 
 
 def hedges_g(a, b):
@@ -268,8 +407,8 @@ def assumption_checks(residuals, groups):
     ])
 
 
-def pairwise_ranktests(seed_df, metric, group_col, order):
-    """all pairwise Mann-Whitney U tests with Holm-corrected p-values."""
+def pairwise_ranktests(seed_df, metric, group_col, order, correction="bonferroni"):
+    """All pairwise Mann-Whitney U tests with Bonferroni (default, Section 1.9) or Holm correction."""
     rows = []
     for i, left in enumerate(order):
         for right in order[i + 1:]:
@@ -281,9 +420,179 @@ def pairwise_ranktests(seed_df, metric, group_col, order):
                          "mean_diff": a.mean() - b.mean(),
                          "hedges_g": g, "g_lo": lo, "g_hi": hi})
     out = pd.DataFrame(rows)
-    out["p_holm"] = holm(out["p_raw"])
-    out["sig"] = out["p_holm"].map(stars)
+    if correction == "bonferroni":
+        out["p_bonf"] = bonferroni(out["p_raw"])
+        out["sig"] = out["p_bonf"].map(stars)
+    else:
+        out["p_holm"] = holm(out["p_raw"])
+        out["sig"] = out["p_holm"].map(stars)
     return out
+
+
+def anova_with_checks(formula, data, metric, cell_cols):
+    """Type-II ANOVA with partial eta^2, Shapiro-Wilk, Levene, and Kruskal-Wallis backup (Section 1.9)."""
+    model, table = anova_table(formula, data)
+    groups = [g[metric].to_numpy() for _, g in data.groupby(list(cell_cols), observed=True)]
+    checks = assumption_checks(model.resid, groups)
+    h, p_kw = stats.kruskal(*groups)
+    kw = {"H": float(h), "p": float(p_kw), "sig": stars(p_kw)}
+    return model, table, checks, kw
+
+
+# ---------------------------------------------------------------------------------------------
+# survival analysis (Section 1.8: Kaplan-Meier, log-rank, Cox PH with runs as clusters)
+# ---------------------------------------------------------------------------------------------
+
+
+def survival_episode_frame(eval_df, group_keys, last_n=LAST_N_EVAL):
+    """Last `last_n` greedy eval episodes per run with event indicator and run cluster id."""
+    ev = add_derived_metrics(eval_df) if "censored" not in eval_df.columns else eval_df.copy()
+    keys = list(group_keys) + ["seed"]
+    tail = ev.sort_values("episode").groupby(keys, observed=True).tail(last_n).copy()
+    tail["event"] = (~tail["censored"]).astype(int)
+    tail["run_cluster"] = (tail[list(group_keys)].astype(str).agg("|".join, axis=1)
+                           + "|seed=" + tail["seed"].astype(str))
+    return tail.reset_index(drop=True)
+
+
+def _km_rmst(km, t_max=1000.0):
+    """Restricted Mean Survival Time up to t_max: exact area under the KM step function."""
+    times = np.asarray(km.surv_times, dtype=float)
+    probs = np.asarray(km.surv_prob, dtype=float)
+    if len(times) == 0:
+        return float(t_max)
+    prev_t, prev_s, area = 0.0, 1.0, 0.0
+    for t, s in zip(times, probs):
+        if t >= t_max:
+            area += prev_s * (t_max - prev_t)
+            return float(area)
+        area += prev_s * (t - prev_t)
+        prev_t, prev_s = t, s
+    area += prev_s * (t_max - prev_t)
+    return float(area)
+
+
+def km_summary(surv_df, group_col, order=None, t_max=1000.0):
+    """Kaplan-Meier summary per group (median survival, survival at t_max, RMST)."""
+    groups = order if order is not None else sorted(surv_df[group_col].unique())
+    rows = []
+    for g in groups:
+        sub = surv_df[surv_df[group_col] == g]
+        if sub.empty:
+            continue
+        km = SurvfuncRight(sub["depletion_step"].to_numpy(dtype=float),
+                           sub["event"].to_numpy(dtype=int))
+        med = km.quantile(0.5)
+        surv_end = float(km.surv_prob[-1]) if len(km.surv_prob) else 1.0
+        rows.append({
+            group_col: g,
+            "n_episodes": len(sub),
+            "n_runs": int(sub["run_cluster"].nunique()),
+            "events": int(sub["event"].sum()),
+            "censored_rate": float(1.0 - sub["event"].mean()),
+            "km_median": float(med) if np.isfinite(med) else np.nan,
+            "km_surv_at_tmax": surv_end,
+            "rmst_1000": _km_rmst(km, t_max=t_max),
+        })
+    return pd.DataFrame(rows)
+
+
+def plot_km_curves(ax, surv_df, group_col, order=None, colors=None, labels=None, linestyles=None):
+    """Kaplan-Meier survival curves P(pool not yet depleted at step t) with 95% CI."""
+    groups = order if order is not None else sorted(surv_df[group_col].unique())
+    pal = colors if colors is not None else (CAT if len(groups) <= 4 else ORDINAL_BLUE)
+    for i, g in enumerate(groups):
+        sub = surv_df[surv_df[group_col] == g]
+        if sub.empty:
+            continue
+        km = SurvfuncRight(sub["depletion_step"].to_numpy(dtype=float),
+                           sub["event"].to_numpy(dtype=int))
+        t = np.concatenate([[0.0], km.surv_times, [float(sub["max_steps"].max())]])
+        s = np.concatenate([[1.0], km.surv_prob, [km.surv_prob[-1] if len(km.surv_prob) else 1.0]])
+        color = pal[i % len(pal)]
+        ls = linestyles[i] if linestyles is not None else "-"
+        lbl = labels[i] if labels is not None else str(g)
+        ax.step(t, s, where="post", color=color, lw=2.0, linestyle=ls, label=lbl)
+        if len(km.surv_times):
+            lo, hi = km.simultaneous_cb(alpha=0.05)
+            t_cb = np.concatenate([[0.0], km.surv_times, [float(sub["max_steps"].max())]])
+            lo_cb = np.concatenate([[1.0], np.clip(lo, 0, 1), [np.clip(lo[-1], 0, 1)]])
+            hi_cb = np.concatenate([[1.0], np.clip(hi, 0, 1), [np.clip(hi[-1], 0, 1)]])
+            ax.fill_between(t_cb, lo_cb, hi_cb, step="post", color=color, alpha=0.10, linewidth=0)
+    ax.set_xlabel("Step within episode")
+    ax.set_ylabel("Survival probability P(resource > 0)")
+    ax.set_ylim(-0.02, 1.04)
+    ax.axhline(0.5, color=INK["grid"], ls=":", lw=1.0)
+
+
+def cox_clustered(formula, surv_df, cluster_col="run_cluster"):
+    """
+    Cox Proportional Hazards model with cluster-robust sandwich SEs (runs as clusters, Section 1.8).
+    Event = pool depletion: HR < 1 means slower depletion (longer survival), HR > 1 faster depletion.
+    """
+    clusters = pd.factorize(surv_df[cluster_col])[0]
+    model = PHReg.from_formula(formula, surv_df, status=surv_df["event"].to_numpy(dtype=int))
+    res = model.fit(groups=clusters)
+    ci = np.asarray(res.conf_int())
+    out = pd.DataFrame({
+        "term": res.model.exog_names,
+        "coef": np.asarray(res.params, dtype=float),
+        "HR": np.exp(np.asarray(res.params, dtype=float)),
+        "HR_lo95": np.exp(ci[:, 0]),
+        "HR_hi95": np.exp(ci[:, 1]),
+        "se_robust": np.asarray(res.bse, dtype=float),
+        "z": np.asarray(res.tvalues, dtype=float),
+        "p": np.asarray(res.pvalues, dtype=float),
+    })
+    out["sig"] = out["p"].map(stars)
+    return out
+
+
+def run_survival_report(eval_df, group_keys, group_col, cox_formula, order=None, colors=None,
+                        labels=None, linestyles=None, title="Survival analysis (Section 1.8)",
+                        last_n=LAST_N_EVAL, show_plot=True):
+    """
+    Complete Section 1.8 survival robustness check on the last `last_n` greedy eval episodes:
+      1. Kaplan-Meier summary per group (median, S(1000), RMST),
+      2. Log-rank test (episode-level reference),
+      3. Cluster-robust Cox PH model with runs as clusters (primary inference),
+      4. Kaplan-Meier survival plot.
+    """
+    surv_df = survival_episode_frame(eval_df, group_keys, last_n=last_n)
+    km_tbl = km_summary(surv_df, group_col, order=order)
+    max_cens = float(km_tbl["censored_rate"].max())
+    print(f"=== {title} ===")
+    print(f"Last {last_n} eval episodes/run: {len(surv_df)} episodes across "
+          f"{surv_df['run_cluster'].nunique()} run clusters "
+          f"(max condition censoring = {max_cens:.1%}; threshold = 10.0%)")
+    display(km_tbl.style.format({"censored_rate": "{:.1%}", "km_surv_at_tmax": "{:.1%}",
+                                 "km_median": "{:.1f}", "rmst_1000": "{:.1f}"}, na_rep=">1000"))
+
+    try:
+        chi2, p_lr = survdiff(surv_df["depletion_step"].to_numpy(dtype=float),
+                              surv_df["event"].to_numpy(dtype=int),
+                              surv_df[group_col].astype(str).to_numpy())
+        print(f"Log-rank test across {group_col} (unclustered episode-level): "
+              f"chi2 = {chi2:.2f}, p = {p_lr:.4g} {stars(p_lr)}")
+    except Exception as exc:
+        print(f"Log-rank test skipped: {exc}")
+
+    print("Cluster-robust Cox PH (event = depletion; HR < 1 -> longer survival, HR > 1 -> faster depletion):")
+    cox_tbl = cox_clustered(cox_formula, surv_df)
+    display(cox_tbl.style.format({"coef": "{:+.3f}", "HR": "{:.3f}", "HR_lo95": "{:.3f}",
+                                  "HR_hi95": "{:.3f}", "se_robust": "{:.3f}",
+                                  "z": "{:+.2f}", "p": "{:.4g}"}))
+
+    if show_plot:
+        fig, ax = plt.subplots(figsize=(7.6, 4.4))
+        plot_km_curves(ax, surv_df, group_col, order=order, colors=colors,
+                       labels=labels, linestyles=linestyles)
+        ax.set_title(title)
+        ax.legend(loc="lower left", fontsize=8.5)
+        fig.tight_layout()
+        plt.show()
+
+    return surv_df, km_tbl, cox_tbl
 
 
 # ---------------------------------------------------------------------------------------------
@@ -317,7 +626,7 @@ def learning_curve(ax, metric, series_specs, smooth=SMOOTH_WINDOW, show_ci=True,
         ax.plot(agg.index, centre, color=spec["color"], lw=2,
                 linestyle=spec.get("linestyle", "-"), label=spec["label"])
     ax.set_xlabel("Training episode")
-    ax.set_ylabel(METRIC_LABEL[metric])
+    ax.set_ylabel(METRIC_LABEL.get(metric, metric))
 
 
 def box_strip(ax, seed_df, metric, group_col, order, colors, ticklabels=None):
@@ -338,7 +647,7 @@ def box_strip(ax, seed_df, metric, group_col, order, colors, ticklabels=None):
         ax.scatter(jitter, values, s=34, color=colour, zorder=3, edgecolor=SURFACE, linewidth=1.2)
     ax.set_xticks(range(1, len(order) + 1))
     ax.set_xticklabels(ticklabels or [str(o) for o in order])
-    ax.set_ylabel(METRIC_LABEL[metric])
+    ax.set_ylabel(METRIC_LABEL.get(metric, metric))
 
 
 # ---------------------------------------------------------------------------------------------
